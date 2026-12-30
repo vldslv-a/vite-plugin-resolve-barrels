@@ -1335,3 +1335,36 @@ describe('Following re-exports', () => {
     expect(transformWith({ code, files })!.code).toBe(code);
   });
 });
+
+describe('Rewriting an import', () => {
+  const files = {
+    'widgets/index.ts': "export { X } from './x';",
+    'widgets/x.ts': 'export const X = 1;',
+  };
+
+  test('keeps the default import beside the named ones', () => {
+    const code = "import widgets, { X } from 'widgets';\n";
+
+    expect(transformWith({ code, files })!.code).toBe(
+      "import { X } from '../widgets/x';\nimport widgets from 'widgets';\n"
+    );
+  });
+
+  test('keeps the default import beside a named one that stays on the barrel', () => {
+    const code = "import widgets, { X, Missing } from 'widgets';\n";
+
+    expect(transformWith({ code, files })!.code).toBe(
+      "import { X } from '../widgets/x';\nimport widgets, { Missing } from 'widgets';\n"
+    );
+  });
+
+  test('rewrites an import once when two directories match it', () => {
+    const res = transformWith({
+      code: "import { X } from 'widgets/nested';\nconsole.log(X);\n",
+      files: { 'widgets/nested/index.ts': "export { X } from './x';", 'widgets/nested/x.ts': 'export const X = 1;' },
+      options: { directories: ['widgets', 'widgets/nested'] },
+    });
+
+    expect(res!.code).toBe("import { X } from '../widgets/nested/x';\nconsole.log(X);\n");
+  });
+});

@@ -212,6 +212,8 @@ export function resolveBarrelsPlugin(options: Options) {
               const namedImports = node.specifiers.filter((specifier) => specifier.type === 'ImportSpecifier');
               const types = namedImports.filter((specifier) => specifier.importKind === 'type');
               const elements = namedImports.filter((specifier) => specifier.importKind !== 'type');
+              const defaultName = node.specifiers.find((specifier) => specifier.type === 'ImportDefaultSpecifier')
+                ?.local.name;
               if (elements.length > 0) {
                 const replacements: (string | null)[] = [];
 
@@ -265,7 +267,7 @@ export function resolveBarrelsPlugin(options: Options) {
 
                 // build replacement text: join only resolved ones but keep unresolved grouped import to original
                 const resolvedImports = replacements.filter((r): r is string => Boolean(r));
-                const unresolvedCount = replacements.filter((r) => !r).length;
+                const unresolvedElements = elements.filter((_, index) => !replacements[index]);
 
                 const start = node.start!;
                 const end = node.end!;
@@ -273,21 +275,19 @@ export function resolveBarrelsPlugin(options: Options) {
 
                 let newText = '';
                 if (resolvedImports.length > 0) newText += resolvedImports.join('\n');
-                const importFromBarrel = (keyword: string, specifiers: typeof namedImports) => {
+                const nameList = (specifiers: typeof namedImports) => {
                   const names = specifiers.map((el) => {
                     const localName = el.local.name;
                     const originalName = getSpecifierName(el.imported);
                     return originalName === localName ? localName : `${originalName} as ${localName}`;
                   });
-                  return `${keyword} { ${names.join(', ')} } from '${spec}';`;
+                  return names.length > 0 ? `{ ${names.join(', ')} }` : undefined;
                 };
                 // Types do not exist at run time: they stay on the barrel, in an import the bundler erases
-                if (types.length > 0) newText += (newText ? '\n' : '') + importFromBarrel('import type', types);
-                if (unresolvedCount > 0) {
-                  // Build import statement with ONLY unresolved identifiers (don't include resolved ones)
-                  const unresolvedElements = elements.filter((_, index) => !replacements[index]);
-                  newText += (newText ? '\n' : '') + importFromBarrel('import', unresolvedElements);
-                }
+                if (types.length > 0) newText += `${newText ? '\n' : ''}import type ${nameList(types)} from '${spec}';`;
+                // Build import statement with ONLY the default and unresolved identifiers (don't include resolved ones)
+                const fromBarrel = [defaultName, nameList(unresolvedElements)].filter(Boolean).join(', ');
+                if (fromBarrel) newText += `${newText ? '\n' : ''}import ${fromBarrel} from '${spec}';`;
 
                 // log either transform details or a simple 'not transformed' message
                 if (resolvedImports.length > 0) {
@@ -298,6 +298,9 @@ export function resolveBarrelsPlugin(options: Options) {
 
                 importEdits.push({ start, end, text: newText });
               }
+
+              // the barrel is found: another directory that matches (`shared` and `shared/ui`) has nothing to add
+              break;
             }
           }
         }
