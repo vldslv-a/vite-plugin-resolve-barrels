@@ -45,18 +45,13 @@ function handleNamedExport(node: NamedExport): ExportInfo[] {
   if (node.declaration) return getDeclaredNames(node.declaration).map((name) => ({ name }));
 
   const module = node.source?.value;
-  return node.specifiers.flatMap((specifier) =>
-    specifier.type === 'ExportSpecifier'
-      ? [
-          {
-            name: getSpecifierName(specifier.exported),
-            local: getSpecifierName(specifier.local),
-            isReexport: module !== undefined,
-            module,
-          },
-        ]
-      : []
-  );
+  return node.specifiers.map((specifier) => ({
+    name: getSpecifierName(specifier.exported),
+    // export * as ns from './x'
+    local: specifier.type === 'ExportSpecifier' ? getSpecifierName(specifier.local) : '*',
+    isReexport: module !== undefined,
+    module,
+  }));
 }
 
 export function parseExportsFromFile(filePath: string): ExportInfo[] {

@@ -1217,3 +1217,121 @@ describe('Type-only imports', () => {
     );
   });
 });
+
+describe('Following re-exports', () => {
+  test.each<{ title: string; code: string; files: Record<string, string>; expected: string }>([
+    {
+      title: 'a name changed by the outer barrel',
+      code: "import { Outer } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export { Inner as Outer } from './nested';",
+        'widgets/nested/index.ts': "export { Inner } from './inner';",
+        'widgets/nested/inner.ts': 'export const Inner = 1;',
+        'widgets/nested/unrelated.ts': 'export const Outer = 2;',
+      },
+      expected: "import { Inner as Outer } from '../widgets/nested/inner';",
+    },
+    {
+      title: 'a name changed in both barrels',
+      code: "import { Outer as Mine } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export { Middle as Outer } from './nested';",
+        'widgets/nested/index.ts': "export { default as Middle } from './inner';",
+        'widgets/nested/inner.ts': 'export default 1;',
+      },
+      expected: "import Mine from '../widgets/nested/inner';",
+    },
+    {
+      title: 'a name two nested barrels export, by the one the outer barrel takes it from',
+      code: "import { X } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export { A } from './one';\nexport { X } from './two';",
+        'widgets/one/index.ts': "export { A, X } from './x';",
+        'widgets/one/x.ts': "export const A = 1;\nexport const X = 'one';",
+        'widgets/two/index.ts': "export { X } from './x';",
+        'widgets/two/x.ts': "export const X = 'two';",
+      },
+      expected: "import { X } from '../widgets/two/x';",
+    },
+    {
+      title: 'export * through nested barrels',
+      code: "import { X } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export * from './empty';\nexport * from './nested';",
+        'widgets/empty.ts': 'export {};',
+        'widgets/nested/index.ts': "export * from './x';",
+        'widgets/nested/x.ts': 'export const X = 1;',
+      },
+      expected: "import { X } from '../widgets/nested/x';",
+    },
+    {
+      title: 'export * to a barrel that names the export',
+      code: "import { X } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export * from './nested';",
+        'widgets/nested/index.ts': "export { X } from './x';",
+        'widgets/nested/x.ts': 'export const X = 1;',
+      },
+      expected: "import { X } from '../widgets/nested/x';",
+    },
+    {
+      title: 'barrels that re-export each other',
+      code: "import { X } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export * from './nested';\nexport * from './x';",
+        'widgets/nested/index.ts': "export * from '..';",
+        'widgets/x.ts': 'export const X = 1;',
+      },
+      expected: "import { X } from '../widgets/x';",
+    },
+    {
+      title: 'a nested barrel that takes the export from a package',
+      code: "import { X } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export * from './nested';",
+        'widgets/nested/index.ts': "export { Y as X } from 'package';",
+      },
+      expected: "import { Y as X } from 'package';",
+    },
+    {
+      title: 'the own code of a barrel, imported from the barrel, beside its re-exports',
+      code: "import { own, X } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export const own = 1;\nexport { X } from './x';",
+        'widgets/x.ts': 'export const X = 1;',
+      },
+      expected: "import { own } from '../widgets/index';\nimport { X } from '../widgets/x';",
+    },
+    {
+      title: 'the own code of a nested barrel, not of a file named as its directory',
+      code: "import { X } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export { X } from './nested/index';",
+        'widgets/nested/index.ts': 'export const X = 1;',
+        'widgets/nested.ts': 'export const X = 2;',
+      },
+      expected: "import { X } from '../widgets/nested/index';",
+    },
+  ])('resolves $title', ({ code, expected, files }) => {
+    expect(transformWith({ code, files })!.code).toBe(expected);
+  });
+
+  test.each<{ title: string; code: string; files: Record<string, string> }>([
+    {
+      title: 'a namespace re-export, whatever another module calls the same',
+      code: "import { shapes } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export * as shapes from './shapes';",
+        'widgets/shapes.ts': 'export const circle = 1;',
+        'widgets/unrelated.ts': 'export const shapes = 2;',
+      },
+    },
+    {
+      title: 'a default export behind export *, which leaves it out',
+      code: "import { default as X } from 'widgets';",
+      files: { 'widgets/index.ts': "export * from './x';", 'widgets/x.ts': 'export default 1;' },
+    },
+  ])('leaves on the barrel $title', ({ code, files }) => {
+    expect(transformWith({ code, files })!.code).toBe(code);
+  });
+});
