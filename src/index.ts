@@ -1,8 +1,10 @@
 import fs from 'fs';
 import path from 'path';
-import ts from 'typescript';
+import MagicString from 'magic-string';
 import { buildExportMap } from './utils/buildExportMap.js';
+import { getSpecifierName, parseModule } from './utils/parseModule.js';
 import { resolveExportThroughBarrel } from './utils/resolveExportThroughBarrel.js';
+import type { Statement } from './utils/parseModule.js';
 import type { Plugin } from 'vite';
 
 /**
@@ -155,7 +157,14 @@ export function resolveBarrelsPlugin(options: Options) {
 
       const fileDir = path.dirname(id);
 
-      const sourceFile = ts.createSourceFile(id, code, ts.ScriptTarget.ESNext, true);
+      let statements: Statement[];
+      try {
+        statements = parseModule(code, id);
+      } catch {
+        // a syntax error: the bundler reports it better than this plugin could
+        return null;
+      }
+
       const importEdits: { start: number; end: number; text: string }[] = [];
 
       const emitLog = (...lines: string[]) => {
@@ -165,9 +174,10 @@ export function resolveBarrelsPlugin(options: Options) {
       };
 
       // eslint-disable-next-line sonarjs/cognitive-complexity
-      const visit = (node: ts.Node) => {
-        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-          const spec = node.moduleSpecifier.text;
+      const visit = (node: Statement) => {
+        // a type-only import is erased from the build, barrel and all: nothing to resolve
+        if (node.type === 'ImportDeclaration' && node.importKind !== 'type') {
+          const spec = node.source.value;
 
           // Try to resolve alias first
           const { path: resolvedSpec, resolved: isAliased } = resolveAlias(spec);
@@ -200,17 +210,19 @@ export function resolveBarrelsPlugin(options: Options) {
               if (!barrelFilePath || !foundRootDir) continue;
 
               // get named imports
-              if (node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)) {
-                const { elements } = node.importClause.namedBindings;
+              const namedImports = node.specifiers.filter((specifier) => specifier.type === 'ImportSpecifier');
+              const types = namedImports.filter((specifier) => specifier.importKind === 'type');
+              const elements = namedImports.filter((specifier) => specifier.importKind !== 'type');
+              const defaultName = node.specifiers.find((specifier) => specifier.type === 'ImportDefaultSpecifier')
+                ?.local.name;
+              if (elements.length > 0) {
                 const replacements: (string | null)[] = [];
 
                 for (const el of elements) {
-                  // `el.name` is the local name (alias in the importing file),
-                  // `el.propertyName` is the original exported name when import uses `as`.
-                  const localName = el.name.text;
-                  let originalName: string;
-                  if (el.propertyName && ts.isIdentifier(el.propertyName)) originalName = el.propertyName.text;
-                  else originalName = localName;
+                  // `el.local` is the local name (alias in the importing file),
+                  // `el.imported` is the original exported name, the same one unless the import uses `as`.
+                  const localName = el.local.name;
+                  const originalName = getSpecifierName(el.imported);
 
                   // resolve where this original exported name comes from by walking re-exports
                   const dirMap = maps.get(dir) ?? new Map<string, string>();
@@ -256,29 +268,27 @@ export function resolveBarrelsPlugin(options: Options) {
 
                 // build replacement text: join only resolved ones but keep unresolved grouped import to original
                 const resolvedImports = replacements.filter((r): r is string => Boolean(r));
-                const unresolvedCount = replacements.filter((r) => !r).length;
+                const unresolvedElements = elements.filter((_, index) => !replacements[index]);
 
-                const original = code.slice(node.getStart(), node.getEnd());
+                const start = node.start!;
+                const end = node.end!;
+                const original = code.slice(start, end);
 
                 let newText = '';
                 if (resolvedImports.length > 0) newText += resolvedImports.join('\n');
-                if (unresolvedCount > 0) {
-                  // Build import statement with ONLY unresolved identifiers (don't include resolved ones)
-                  const unresolvedElements = elements.filter((_, index) => !replacements[index]);
-                  const unresolvedImports = unresolvedElements
-                    .map((el) => {
-                      const localName = el.name.text;
-                      if (el.propertyName && ts.isIdentifier(el.propertyName)) {
-                        const originalName = el.propertyName.text;
-                        return `${originalName} as ${localName}`;
-                      }
-                      return localName;
-                    })
-                    .join(', ');
-
-                  const unresolvedImportStatement = `import { ${unresolvedImports} } from '${spec}';`;
-                  newText += (newText ? '\n' : '') + unresolvedImportStatement;
-                }
+                const nameList = (specifiers: typeof namedImports) => {
+                  const names = specifiers.map((el) => {
+                    const localName = el.local.name;
+                    const originalName = getSpecifierName(el.imported);
+                    return originalName === localName ? localName : `${originalName} as ${localName}`;
+                  });
+                  return names.length > 0 ? `{ ${names.join(', ')} }` : undefined;
+                };
+                // Types do not exist at run time: they stay on the barrel, in an import the bundler erases
+                if (types.length > 0) newText += `${newText ? '\n' : ''}import type ${nameList(types)} from '${spec}';`;
+                // Build import statement with ONLY the default and unresolved identifiers (don't include resolved ones)
+                const fromBarrel = [defaultName, nameList(unresolvedElements)].filter(Boolean).join(', ');
+                if (fromBarrel) newText += `${newText ? '\n' : ''}import ${fromBarrel} from '${spec}';`;
 
                 // log either transform details or a simple 'not transformed' message
                 if (resolvedImports.length > 0) {
@@ -287,27 +297,24 @@ export function resolveBarrelsPlugin(options: Options) {
                   emitLog(`[resolve-barrels] ${id}:`, 'import is not transformed:', original);
                 }
 
-                importEdits.push({ start: node.getStart(), end: node.getEnd(), text: newText });
+                importEdits.push({ start, end, text: newText });
               }
+
+              // the barrel is found: another directory that matches (`shared` and `shared/ui`) has nothing to add
+              break;
             }
           }
         }
-
-        ts.forEachChild(node, visit);
       };
 
-      visit(sourceFile);
+      statements.forEach(visit);
 
       if (importEdits.length === 0) return null;
 
-      // apply edits from end to start
-      let out = code;
-      importEdits.sort((a, b) => b.start - a.start);
-      for (const e of importEdits) {
-        out = `${out.slice(0, e.start)}${e.text}${out.slice(e.end)}`;
-      }
+      const out = new MagicString(code);
+      for (const e of importEdits) out.update(e.start, e.end, e.text);
 
-      return { code: out, map: { version: 3, names: [], sources: [], mappings: '' } };
+      return { code: out.toString(), map: out.generateMap({ hires: 'boundary', source: id, includeContent: true }) };
     },
   } satisfies Plugin;
 }

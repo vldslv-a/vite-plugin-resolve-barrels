@@ -146,7 +146,8 @@ const config = [
 
       // Import rules
       'import-x/consistent-type-specifier-style': ['error', 'prefer-top-level'],
-      'import-x/extensions': ['error', 'never'],
+      // Relative imports carry `.js`: Node's ESM, which `module: nodenext` follows, requires it
+      'import-x/extensions': ['error', 'never', { js: 'ignorePackages' }],
       'import-x/no-cycle': 'error',
       'import-x/no-extraneous-dependencies': ['error', { devDependencies: true }],
       'import-x/newline-after-import': 'error',

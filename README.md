@@ -59,6 +59,8 @@ import { ProductList } from './widgets/products/productList';
 npm install -D vite-plugin-resolve-barrels
 ```
 
+Works with Vite 7 and 8. The project may have any version of TypeScript, or none: the plugin reads code with its own parser (`@babel/parser`).
+
 ## ⚙️ Usage
 
 ### 🚀 Basic Configuration
@@ -341,7 +343,7 @@ resolveBarrelsPlugin({
 
 > 1️⃣ **Barrel files analysis** - scans index.ts files in specified directories  
 > 2️⃣ **Export maps building** - creates a map of what is exported from where  
-> 3️⃣ **AST transformation** - analyzes imports through TypeScript AST  
+> 3️⃣ **AST transformation** - analyzes imports through the AST of `@babel/parser`  
 > 4️⃣ **Import replacement** - replaces barrel imports with direct imports
 
 ### 📥 Supported Import Forms
@@ -351,6 +353,12 @@ resolveBarrelsPlugin({
 import { Component } from 'widgets';
 import { Component as MyComponent } from 'widgets/auth';
 import { Component1, Component2 } from 'features/auth';
+
+// ✅ Types stay types: type-only imports are left as they are, the bundler erases them
+import type { Props } from 'widgets';
+import { type Props, Component } from 'widgets';
+// → import { Component } from './widgets/component';
+// → import type { Props } from 'widgets';
 
 // ❌ Not supported (yet)
 import * as widgets from 'widgets';

@@ -1,9 +1,11 @@
 /* eslint-disable sonarjs/no-duplicate-string */
 
 import fs from 'fs';
+import { SourceMap } from 'module';
 import os from 'os';
 import path from 'path';
 import { resolveBarrelsPlugin } from './index.js';
+import type { SourceMapPayload } from 'module';
 
 global.console.log = jest.fn();
 
@@ -21,6 +23,30 @@ function callPluginMethod(
 function callPluginMethod(plugin: ReturnType<typeof resolveBarrelsPlugin>, method: string, ...args: unknown[]) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-call
   return (plugin[method as keyof typeof plugin] as any)(...args);
+}
+
+/** Writes `files` under src/, then runs the plugin on `code` as src/consumer/<consumer>. */
+function transformWith({
+  code,
+  consumer = 'file.tsx',
+  files,
+  options,
+}: {
+  code: string;
+  consumer?: string;
+  files: Record<string, string>;
+  options?: Partial<Parameters<typeof resolveBarrelsPlugin>[0]>;
+}) {
+  for (const [name, source] of Object.entries(files)) {
+    const file = path.join(tmpDir, 'src', name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, source);
+  }
+
+  process.chdir(tmpDir);
+  const plugin = resolveBarrelsPlugin({ directories: ['widgets'], ...options });
+  callPluginMethod(plugin, 'buildStart');
+  return callPluginMethod(plugin, 'transform', code, path.join(tmpDir, 'src', 'consumer', consumer));
 }
 
 beforeEach(() => {
@@ -285,9 +311,10 @@ test('buildStart handles writeFileSync errors gracefully', () => {
       logToFile: true,
       logFilePath: 'some/path',
     });
-    // should not throw
-    callPluginMethod(plugin, 'buildStart');
-    callPluginMethod(plugin, 'buildEnd');
+    expect(() => {
+      callPluginMethod(plugin, 'buildStart');
+      callPluginMethod(plugin, 'buildEnd');
+    }).not.toThrow();
   } finally {
     fs.writeFileSync = orig;
   }
@@ -1013,5 +1040,344 @@ describe('Default export support', () => {
     expect(res).not.toBeNull();
     expect(res!.code).toMatch(/import Btn from '.*Button'/);
     callPluginMethod(plugin, 'buildEnd');
+  });
+});
+
+describe('Parsing without the TypeScript compiler', () => {
+  test('works when the installed typescript has no compiler API, as TypeScript 7', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'src', 'widgets', 'foo.ts'), 'export const Component = 42;\n');
+    fs.writeFileSync(path.join(tmpDir, 'src', 'widgets', 'index.ts'), "export { Component } from './foo';\n");
+    process.chdir(tmpDir);
+
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('typescript', () => ({ version: '7.0.2' }));
+      const isolated = await import('./index.js');
+      const plugin = isolated.resolveBarrelsPlugin({ directories: ['widgets'] });
+      callPluginMethod(plugin, 'buildStart');
+      const res = callPluginMethod(
+        plugin,
+        'transform',
+        "import { Component } from 'widgets';\n",
+        path.join(tmpDir, 'src', 'consumer', 'file.ts')
+      );
+
+      expect(res!.code).toBe("import { Component } from '../widgets/foo';\n");
+    });
+    jest.dontMock('typescript');
+  });
+
+  test.each([
+    ['ts', 'const a = <number>value;\nconst b = value satisfies number;'],
+    ['ts', 'enum E { A }\nabstract class C<T> { constructor(private readonly x: T) {} }\ndeclare const d: E;'],
+    ['ts', 'function f(a: string): void;\nfunction f(a: unknown) {}\n@dec() class D { @dec x = 1; }'],
+    ['tsx', 'const f = <T,>(a: T) => <div {...a}>{a as string}</div>;'],
+    ['jsx', 'const f = (a) => <>{a}</>;'],
+    ['js', 'const f = (a) => <div>{a}</div>;'],
+  ])('reads the syntax of .%s: %s', (extension, rest) => {
+    const res = transformWith({
+      code: `import { Component } from 'widgets';\n${rest}\n`,
+      consumer: `file.${extension}`,
+      files: {
+        'widgets/foo.ts': 'export const Component = 42;',
+        'widgets/index.ts': "export { Component } from './foo';",
+      },
+    });
+
+    expect(res!.code).toBe(`import { Component } from '../widgets/foo';\n${rest}\n`);
+  });
+
+  test('finds every kind of export', () => {
+    const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'fn', 'asyncFn', 'over', 'Cls', 'Abs', 'Shape', 'Enum'];
+    const res = transformWith({
+      code: `import { ${names.join(', ')}, local as renamed } from 'widgets';\n`,
+      files: {
+        'widgets/index.ts': "export * from './all';",
+        'widgets/all.ts': [
+          'export const a = 1, b: number = 2;',
+          'export const [c, , d = 1, ...e] = [1, 2, 3, 4];',
+          'export const { f, x: g, y: h = 1, ...i } = { f: 1, x: 2 };',
+          'export function fn() {}',
+          'export async function asyncFn() {}',
+          'export function over(x: string): void;',
+          'export function over(x: unknown) {}',
+          'export class Cls {}',
+          'export abstract class Abs {}',
+          'export interface Shape { a: number }',
+          'export const enum Enum { A }',
+          'const inner = 1;',
+          'export { inner as local };',
+        ].join('\n'),
+      },
+    });
+
+    expect(res!.code).toBe(
+      [
+        ...names.map((name) => `import { ${name} } from '../widgets/all';`),
+        "import { local as renamed } from '../widgets/all';\n",
+      ].join('\n')
+    );
+  });
+
+  test('keeps the exported name of an import written as a string', () => {
+    const res = transformWith({
+      code: "import { 'any name' as a, 'missing name' as b } from 'widgets';\n",
+      files: {
+        'widgets/foo.ts': "const a = 1;\nexport { a as 'any name' };",
+        'widgets/index.ts': "export { 'any name' } from './foo';",
+      },
+    });
+
+    expect(res!.code).toBe(
+      `import { "any name" as a } from '../widgets/foo';\nimport { "missing name" as b } from 'widgets';\n`
+    );
+  });
+
+  test('leaves a file it cannot parse to the bundler, which reports the syntax error', () => {
+    const res = transformWith({
+      code: "import { Component } from 'widgets';\nconst = ;\n",
+      files: {
+        'widgets/foo.ts': 'export const Component = 42;',
+        'widgets/index.ts': "export { Component } from './foo';",
+      },
+    });
+
+    expect(res).toBeNull();
+  });
+
+  test('ignores text in strings and comments that looks like an import', () => {
+    const res = transformWith({
+      code: [
+        `const a = "import { Component } from 'widgets';";`,
+        "const b = `import { Component } from 'widgets';`;",
+        "// import { Component } from 'widgets';",
+        "/* import { Component } from 'widgets'; */",
+      ].join('\n'),
+      files: {
+        'widgets/foo.ts': 'export const Component = 42;',
+        'widgets/index.ts': "export { Component } from './foo';",
+      },
+    });
+
+    expect(res).toBeNull();
+  });
+});
+
+describe('Type-only imports', () => {
+  const files = {
+    'widgets/index.ts': "export type { Props } from './button';\nexport { Button, type Size } from './button';",
+    'widgets/button.ts':
+      'export interface Props {}\nexport type Size = 1;\nexport const Button = 1;\nexport default 2;',
+  };
+
+  test.each([
+    "import type { Props } from 'widgets';",
+    "import type { Props as ButtonProps, Size } from 'widgets';",
+    "import { type Props } from 'widgets';",
+    "import { type Props as ButtonProps, type Size } from 'widgets';",
+    "import type Default from 'widgets';",
+    "import type * as widgets from 'widgets';",
+    "export type { Props } from 'widgets';",
+    "export { type Props, Button } from 'widgets';",
+    "export type * from 'widgets';",
+  ])('leaves as it is: %s', (code) => {
+    expect(transformWith({ code, files })).toBeNull();
+  });
+
+  test('keeps the kind of each specifier of a mixed import', () => {
+    const res = transformWith({
+      code: "import { type Props, Button, type Size as S, Missing, Button as B } from 'widgets';\n",
+      files,
+    });
+
+    expect(res!.code).toBe(
+      [
+        "import { Button } from '../widgets/button';",
+        "import { Button as B } from '../widgets/button';",
+        "import type { Props, Size as S } from 'widgets';",
+        "import { Missing } from 'widgets';\n",
+      ].join('\n')
+    );
+  });
+
+  test('keeps the kinds when no value of the import is resolved', () => {
+    const res = transformWith({ code: "import { type Props, Missing } from 'widgets';\n", files });
+
+    expect(res!.code).toBe("import type { Props } from 'widgets';\nimport { Missing } from 'widgets';\n");
+  });
+
+  test('imports a value named type as a value', () => {
+    const res = transformWith({
+      code: "import { type, type as kind } from 'widgets';\n",
+      files: {
+        'widgets/index.ts': "export { type } from './type';",
+        'widgets/type.ts': 'const type = 1;\nexport { type };',
+      },
+    });
+
+    expect(res!.code).toBe(
+      "import { type } from '../widgets/type';\nimport { type as kind } from '../widgets/type';\n"
+    );
+  });
+});
+
+describe('Following re-exports', () => {
+  test.each<{ title: string; code: string; files: Record<string, string>; expected: string }>([
+    {
+      title: 'a name changed by the outer barrel',
+      code: "import { Outer } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export { Inner as Outer } from './nested';",
+        'widgets/nested/index.ts': "export { Inner } from './inner';",
+        'widgets/nested/inner.ts': 'export const Inner = 1;',
+        'widgets/nested/unrelated.ts': 'export const Outer = 2;',
+      },
+      expected: "import { Inner as Outer } from '../widgets/nested/inner';",
+    },
+    {
+      title: 'a name changed in both barrels',
+      code: "import { Outer as Mine } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export { Middle as Outer } from './nested';",
+        'widgets/nested/index.ts': "export { default as Middle } from './inner';",
+        'widgets/nested/inner.ts': 'export default 1;',
+      },
+      expected: "import Mine from '../widgets/nested/inner';",
+    },
+    {
+      title: 'a name two nested barrels export, by the one the outer barrel takes it from',
+      code: "import { X } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export { A } from './one';\nexport { X } from './two';",
+        'widgets/one/index.ts': "export { A, X } from './x';",
+        'widgets/one/x.ts': "export const A = 1;\nexport const X = 'one';",
+        'widgets/two/index.ts': "export { X } from './x';",
+        'widgets/two/x.ts': "export const X = 'two';",
+      },
+      expected: "import { X } from '../widgets/two/x';",
+    },
+    {
+      title: 'export * through nested barrels',
+      code: "import { X } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export * from './empty';\nexport * from './nested';",
+        'widgets/empty.ts': 'export {};',
+        'widgets/nested/index.ts': "export * from './x';",
+        'widgets/nested/x.ts': 'export const X = 1;',
+      },
+      expected: "import { X } from '../widgets/nested/x';",
+    },
+    {
+      title: 'export * to a barrel that names the export',
+      code: "import { X } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export * from './nested';",
+        'widgets/nested/index.ts': "export { X } from './x';",
+        'widgets/nested/x.ts': 'export const X = 1;',
+      },
+      expected: "import { X } from '../widgets/nested/x';",
+    },
+    {
+      title: 'barrels that re-export each other',
+      code: "import { X } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export * from './nested';\nexport * from './x';",
+        'widgets/nested/index.ts': "export * from '..';",
+        'widgets/x.ts': 'export const X = 1;',
+      },
+      expected: "import { X } from '../widgets/x';",
+    },
+    {
+      title: 'a nested barrel that takes the export from a package',
+      code: "import { X } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export * from './nested';",
+        'widgets/nested/index.ts': "export { Y as X } from 'package';",
+      },
+      expected: "import { Y as X } from 'package';",
+    },
+    {
+      title: 'the own code of a barrel, imported from the barrel, beside its re-exports',
+      code: "import { own, X } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export const own = 1;\nexport { X } from './x';",
+        'widgets/x.ts': 'export const X = 1;',
+      },
+      expected: "import { own } from '../widgets/index';\nimport { X } from '../widgets/x';",
+    },
+    {
+      title: 'the own code of a nested barrel, not of a file named as its directory',
+      code: "import { X } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export { X } from './nested/index';",
+        'widgets/nested/index.ts': 'export const X = 1;',
+        'widgets/nested.ts': 'export const X = 2;',
+      },
+      expected: "import { X } from '../widgets/nested/index';",
+    },
+  ])('resolves $title', ({ code, expected, files }) => {
+    expect(transformWith({ code, files })!.code).toBe(expected);
+  });
+
+  test.each<{ title: string; code: string; files: Record<string, string> }>([
+    {
+      title: 'a namespace re-export, whatever another module calls the same',
+      code: "import { shapes } from 'widgets';",
+      files: {
+        'widgets/index.ts': "export * as shapes from './shapes';",
+        'widgets/shapes.ts': 'export const circle = 1;',
+        'widgets/unrelated.ts': 'export const shapes = 2;',
+      },
+    },
+    {
+      title: 'a default export behind export *, which leaves it out',
+      code: "import { default as X } from 'widgets';",
+      files: { 'widgets/index.ts': "export * from './x';", 'widgets/x.ts': 'export default 1;' },
+    },
+  ])('leaves on the barrel $title', ({ code, files }) => {
+    expect(transformWith({ code, files })!.code).toBe(code);
+  });
+});
+
+describe('Rewriting an import', () => {
+  const files = {
+    'widgets/index.ts': "export { X } from './x';",
+    'widgets/x.ts': 'export const X = 1;',
+  };
+
+  test('keeps the default import beside the named ones', () => {
+    const code = "import widgets, { X } from 'widgets';\n";
+
+    expect(transformWith({ code, files })!.code).toBe(
+      "import { X } from '../widgets/x';\nimport widgets from 'widgets';\n"
+    );
+  });
+
+  test('keeps the default import beside a named one that stays on the barrel', () => {
+    const code = "import widgets, { X, Missing } from 'widgets';\n";
+
+    expect(transformWith({ code, files })!.code).toBe(
+      "import { X } from '../widgets/x';\nimport widgets, { Missing } from 'widgets';\n"
+    );
+  });
+
+  test('rewrites an import once when two directories match it', () => {
+    const res = transformWith({
+      code: "import { X } from 'widgets/nested';\nconsole.log(X);\n",
+      files: { 'widgets/nested/index.ts': "export { X } from './x';", 'widgets/nested/x.ts': 'export const X = 1;' },
+      options: { directories: ['widgets', 'widgets/nested'] },
+    });
+
+    expect(res!.code).toBe("import { X } from '../widgets/nested/x';\nconsole.log(X);\n");
+  });
+
+  test('maps the code after a rewritten import to where it was', () => {
+    const code = "import {\n  X,\n  Missing,\n} from 'widgets';\n\nthrow new Error(X + Missing);\n";
+    const res = transformWith({ code, files })!;
+
+    const line = res.code.split('\n').findIndex((text) => text.startsWith('throw'));
+    const map = JSON.parse(JSON.stringify(res.map)) as SourceMapPayload;
+
+    expect(line).not.toBe(5);
+    expect(new SourceMap(map).findEntry(line, 0)).toMatchObject({ originalColumn: 0, originalLine: 5 });
   });
 });
