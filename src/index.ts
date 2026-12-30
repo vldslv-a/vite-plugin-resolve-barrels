@@ -174,7 +174,8 @@ export function resolveBarrelsPlugin(options: Options) {
 
       // eslint-disable-next-line sonarjs/cognitive-complexity
       const visit = (node: Statement) => {
-        if (node.type === 'ImportDeclaration') {
+        // a type-only import is erased from the build, barrel and all: nothing to resolve
+        if (node.type === 'ImportDeclaration' && node.importKind !== 'type') {
           const spec = node.source.value;
 
           // Try to resolve alias first
@@ -208,7 +209,9 @@ export function resolveBarrelsPlugin(options: Options) {
               if (!barrelFilePath || !foundRootDir) continue;
 
               // get named imports
-              const elements = node.specifiers.filter((specifier) => specifier.type === 'ImportSpecifier');
+              const namedImports = node.specifiers.filter((specifier) => specifier.type === 'ImportSpecifier');
+              const types = namedImports.filter((specifier) => specifier.importKind === 'type');
+              const elements = namedImports.filter((specifier) => specifier.importKind !== 'type');
               if (elements.length > 0) {
                 const replacements: (string | null)[] = [];
 
@@ -270,19 +273,20 @@ export function resolveBarrelsPlugin(options: Options) {
 
                 let newText = '';
                 if (resolvedImports.length > 0) newText += resolvedImports.join('\n');
+                const importFromBarrel = (keyword: string, specifiers: typeof namedImports) => {
+                  const names = specifiers.map((el) => {
+                    const localName = el.local.name;
+                    const originalName = getSpecifierName(el.imported);
+                    return originalName === localName ? localName : `${originalName} as ${localName}`;
+                  });
+                  return `${keyword} { ${names.join(', ')} } from '${spec}';`;
+                };
+                // Types do not exist at run time: they stay on the barrel, in an import the bundler erases
+                if (types.length > 0) newText += (newText ? '\n' : '') + importFromBarrel('import type', types);
                 if (unresolvedCount > 0) {
                   // Build import statement with ONLY unresolved identifiers (don't include resolved ones)
                   const unresolvedElements = elements.filter((_, index) => !replacements[index]);
-                  const unresolvedImports = unresolvedElements
-                    .map((el) => {
-                      const localName = el.local.name;
-                      const originalName = getSpecifierName(el.imported);
-                      return originalName === localName ? localName : `${originalName} as ${localName}`;
-                    })
-                    .join(', ');
-
-                  const unresolvedImportStatement = `import { ${unresolvedImports} } from '${spec}';`;
-                  newText += (newText ? '\n' : '') + unresolvedImportStatement;
+                  newText += (newText ? '\n' : '') + importFromBarrel('import', unresolvedElements);
                 }
 
                 // log either transform details or a simple 'not transformed' message

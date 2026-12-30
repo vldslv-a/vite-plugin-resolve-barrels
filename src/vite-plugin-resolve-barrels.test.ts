@@ -1159,3 +1159,61 @@ describe('Parsing without the TypeScript compiler', () => {
     expect(res).toBeNull();
   });
 });
+
+describe('Type-only imports', () => {
+  const files = {
+    'widgets/index.ts': "export type { Props } from './button';\nexport { Button, type Size } from './button';",
+    'widgets/button.ts':
+      'export interface Props {}\nexport type Size = 1;\nexport const Button = 1;\nexport default 2;',
+  };
+
+  test.each([
+    "import type { Props } from 'widgets';",
+    "import type { Props as ButtonProps, Size } from 'widgets';",
+    "import { type Props } from 'widgets';",
+    "import { type Props as ButtonProps, type Size } from 'widgets';",
+    "import type Default from 'widgets';",
+    "import type * as widgets from 'widgets';",
+    "export type { Props } from 'widgets';",
+    "export { type Props, Button } from 'widgets';",
+    "export type * from 'widgets';",
+  ])('leaves as it is: %s', (code) => {
+    expect(transformWith({ code, files })).toBeNull();
+  });
+
+  test('keeps the kind of each specifier of a mixed import', () => {
+    const res = transformWith({
+      code: "import { type Props, Button, type Size as S, Missing, Button as B } from 'widgets';\n",
+      files,
+    });
+
+    expect(res!.code).toBe(
+      [
+        "import { Button } from '../widgets/button';",
+        "import { Button as B } from '../widgets/button';",
+        "import type { Props, Size as S } from 'widgets';",
+        "import { Missing } from 'widgets';\n",
+      ].join('\n')
+    );
+  });
+
+  test('keeps the kinds when no value of the import is resolved', () => {
+    const res = transformWith({ code: "import { type Props, Missing } from 'widgets';\n", files });
+
+    expect(res!.code).toBe("import type { Props } from 'widgets';\nimport { Missing } from 'widgets';\n");
+  });
+
+  test('imports a value named type as a value', () => {
+    const res = transformWith({
+      code: "import { type, type as kind } from 'widgets';\n",
+      files: {
+        'widgets/index.ts': "export { type } from './type';",
+        'widgets/type.ts': 'const type = 1;\nexport { type };',
+      },
+    });
+
+    expect(res!.code).toBe(
+      "import { type } from '../widgets/type';\nimport { type as kind } from '../widgets/type';\n"
+    );
+  });
+});

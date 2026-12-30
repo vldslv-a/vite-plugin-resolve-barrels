@@ -354,6 +354,12 @@ import { Component } from 'widgets';
 import { Component as MyComponent } from 'widgets/auth';
 import { Component1, Component2 } from 'features/auth';
 
+// ✅ Types stay types: type-only imports are left as they are, the bundler erases them
+import type { Props } from 'widgets';
+import { type Props, Component } from 'widgets';
+// → import { Component } from './widgets/component';
+// → import type { Props } from 'widgets';
+
 // ❌ Not supported (yet)
 import * as widgets from 'widgets';
 import widgets from 'widgets';
