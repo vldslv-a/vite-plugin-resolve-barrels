@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import MagicString from 'magic-string';
 import { buildExportMap } from './utils/buildExportMap.js';
 import { getSpecifierName, parseModule } from './utils/parseModule.js';
 import { resolveExportThroughBarrel } from './utils/resolveExportThroughBarrel.js';
@@ -310,14 +311,10 @@ export function resolveBarrelsPlugin(options: Options) {
 
       if (importEdits.length === 0) return null;
 
-      // apply edits from end to start
-      let out = code;
-      importEdits.sort((a, b) => b.start - a.start);
-      for (const e of importEdits) {
-        out = `${out.slice(0, e.start)}${e.text}${out.slice(e.end)}`;
-      }
+      const out = new MagicString(code);
+      for (const e of importEdits) out.update(e.start, e.end, e.text);
 
-      return { code: out, map: { version: 3, names: [], sources: [], mappings: '' } };
+      return { code: out.toString(), map: out.generateMap({ hires: 'boundary', source: id, includeContent: true }) };
     },
   } satisfies Plugin;
 }

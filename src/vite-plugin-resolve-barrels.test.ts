@@ -1,9 +1,11 @@
 /* eslint-disable sonarjs/no-duplicate-string */
 
 import fs from 'fs';
+import { SourceMap } from 'module';
 import os from 'os';
 import path from 'path';
 import { resolveBarrelsPlugin } from './index.js';
+import type { SourceMapPayload } from 'module';
 
 global.console.log = jest.fn();
 
@@ -1366,5 +1368,16 @@ describe('Rewriting an import', () => {
     });
 
     expect(res!.code).toBe("import { X } from '../widgets/nested/x';\nconsole.log(X);\n");
+  });
+
+  test('maps the code after a rewritten import to where it was', () => {
+    const code = "import {\n  X,\n  Missing,\n} from 'widgets';\n\nthrow new Error(X + Missing);\n";
+    const res = transformWith({ code, files })!;
+
+    const line = res.code.split('\n').findIndex((text) => text.startsWith('throw'));
+    const map = JSON.parse(JSON.stringify(res.map)) as SourceMapPayload;
+
+    expect(line).not.toBe(5);
+    expect(new SourceMap(map).findEntry(line, 0)).toMatchObject({ originalColumn: 0, originalLine: 5 });
   });
 });
