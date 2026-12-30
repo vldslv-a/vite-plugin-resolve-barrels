@@ -23,6 +23,30 @@ function callPluginMethod(plugin: ReturnType<typeof resolveBarrelsPlugin>, metho
   return (plugin[method as keyof typeof plugin] as any)(...args);
 }
 
+/** Writes `files` under src/, then runs the plugin on `code` as src/consumer/<consumer>. */
+function transformWith({
+  code,
+  consumer = 'file.tsx',
+  files,
+  options,
+}: {
+  code: string;
+  consumer?: string;
+  files: Record<string, string>;
+  options?: Partial<Parameters<typeof resolveBarrelsPlugin>[0]>;
+}) {
+  for (const [name, source] of Object.entries(files)) {
+    const file = path.join(tmpDir, 'src', name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, source);
+  }
+
+  process.chdir(tmpDir);
+  const plugin = resolveBarrelsPlugin({ directories: ['widgets'], ...options });
+  callPluginMethod(plugin, 'buildStart');
+  return callPluginMethod(plugin, 'transform', code, path.join(tmpDir, 'src', 'consumer', consumer));
+}
+
 beforeEach(() => {
   origCwd = process.cwd();
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'resolve-barrels-'));
@@ -1014,5 +1038,124 @@ describe('Default export support', () => {
     expect(res).not.toBeNull();
     expect(res!.code).toMatch(/import Btn from '.*Button'/);
     callPluginMethod(plugin, 'buildEnd');
+  });
+});
+
+describe('Parsing without the TypeScript compiler', () => {
+  test('works when the installed typescript has no compiler API, as TypeScript 7', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'src', 'widgets', 'foo.ts'), 'export const Component = 42;\n');
+    fs.writeFileSync(path.join(tmpDir, 'src', 'widgets', 'index.ts'), "export { Component } from './foo';\n");
+    process.chdir(tmpDir);
+
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('typescript', () => ({ version: '7.0.2' }));
+      const isolated = await import('./index.js');
+      const plugin = isolated.resolveBarrelsPlugin({ directories: ['widgets'] });
+      callPluginMethod(plugin, 'buildStart');
+      const res = callPluginMethod(
+        plugin,
+        'transform',
+        "import { Component } from 'widgets';\n",
+        path.join(tmpDir, 'src', 'consumer', 'file.ts')
+      );
+
+      expect(res!.code).toBe("import { Component } from '../widgets/foo';\n");
+    });
+    jest.dontMock('typescript');
+  });
+
+  test.each([
+    ['ts', 'const a = <number>value;\nconst b = value satisfies number;'],
+    ['ts', 'enum E { A }\nabstract class C<T> { constructor(private readonly x: T) {} }\ndeclare const d: E;'],
+    ['ts', 'function f(a: string): void;\nfunction f(a: unknown) {}\n@dec() class D { @dec x = 1; }'],
+    ['tsx', 'const f = <T,>(a: T) => <div {...a}>{a as string}</div>;'],
+    ['jsx', 'const f = (a) => <>{a}</>;'],
+    ['js', 'const f = (a) => <div>{a}</div>;'],
+  ])('reads the syntax of .%s: %s', (extension, rest) => {
+    const res = transformWith({
+      code: `import { Component } from 'widgets';\n${rest}\n`,
+      consumer: `file.${extension}`,
+      files: {
+        'widgets/foo.ts': 'export const Component = 42;',
+        'widgets/index.ts': "export { Component } from './foo';",
+      },
+    });
+
+    expect(res!.code).toBe(`import { Component } from '../widgets/foo';\n${rest}\n`);
+  });
+
+  test('finds every kind of export', () => {
+    const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'fn', 'asyncFn', 'over', 'Cls', 'Abs', 'Shape', 'Enum'];
+    const res = transformWith({
+      code: `import { ${names.join(', ')}, local as renamed } from 'widgets';\n`,
+      files: {
+        'widgets/index.ts': "export * from './all';",
+        'widgets/all.ts': [
+          'export const a = 1, b: number = 2;',
+          'export const [c, , d = 1, ...e] = [1, 2, 3, 4];',
+          'export const { f, x: g, y: h = 1, ...i } = { f: 1, x: 2 };',
+          'export function fn() {}',
+          'export async function asyncFn() {}',
+          'export function over(x: string): void;',
+          'export function over(x: unknown) {}',
+          'export class Cls {}',
+          'export abstract class Abs {}',
+          'export interface Shape { a: number }',
+          'export const enum Enum { A }',
+          'const inner = 1;',
+          'export { inner as local };',
+        ].join('\n'),
+      },
+    });
+
+    expect(res!.code).toBe(
+      [
+        ...names.map((name) => `import { ${name} } from '../widgets/all';`),
+        "import { local as renamed } from '../widgets/all';\n",
+      ].join('\n')
+    );
+  });
+
+  test('keeps the exported name of an import written as a string', () => {
+    const res = transformWith({
+      code: "import { 'any name' as a, 'missing name' as b } from 'widgets';\n",
+      files: {
+        'widgets/foo.ts': "const a = 1;\nexport { a as 'any name' };",
+        'widgets/index.ts': "export { 'any name' } from './foo';",
+      },
+    });
+
+    expect(res!.code).toBe(
+      `import { "any name" as a } from '../widgets/foo';\nimport { "missing name" as b } from 'widgets';\n`
+    );
+  });
+
+  test('leaves a file it cannot parse to the bundler, which reports the syntax error', () => {
+    const res = transformWith({
+      code: "import { Component } from 'widgets';\nconst = ;\n",
+      files: {
+        'widgets/foo.ts': 'export const Component = 42;',
+        'widgets/index.ts': "export { Component } from './foo';",
+      },
+    });
+
+    expect(res).toBeNull();
+  });
+
+  test('ignores text in strings and comments that looks like an import', () => {
+    const res = transformWith({
+      code: [
+        `const a = "import { Component } from 'widgets';";`,
+        "const b = `import { Component } from 'widgets';`;",
+        "// import { Component } from 'widgets';",
+        "/* import { Component } from 'widgets'; */",
+      ].join('\n'),
+      files: {
+        'widgets/foo.ts': 'export const Component = 42;',
+        'widgets/index.ts': "export { Component } from './foo';",
+      },
+    });
+
+    expect(res).toBeNull();
   });
 });

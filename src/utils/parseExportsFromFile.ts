@@ -1,103 +1,72 @@
 import fs from 'fs';
-import ts from 'typescript';
+import { getSpecifierName, parseModule } from './parseModule.js';
+import type { Statement } from './parseModule.js';
 
-type ExportInfo = { name: string; local?: string; isReexport?: boolean; module?: string };
+export type ExportInfo = { name: string; local?: string; isReexport?: boolean; module?: string };
 
-function handleExportDeclaration(node: ts.ExportDeclaration): ExportInfo[] {
-  const exports: ExportInfo[] = [];
-  let moduleSpec: string | undefined;
+type NamedExport = Extract<Statement, { type: 'ExportNamedDeclaration' }>;
+type Declaration = NonNullable<NamedExport['declaration']>;
+type Binding = Extract<Declaration, { type: 'VariableDeclaration' }>['declarations'][number]['id'];
+type Property = Extract<Extract<Binding, { type: 'ObjectPattern' }>['properties'][number], { type: 'ObjectProperty' }>;
 
-  if (node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-    moduleSpec = node.moduleSpecifier.text;
+/** Names bound by the left side of a declaration: `X`, `[A, B = 1]`, `{ C, d: D, ...rest }`. */
+function getBoundNames(node: Binding | Property['value']): string[] {
+  if (node.type === 'Identifier') return [node.name];
+  if (node.type === 'AssignmentPattern') return getBoundNames(node.left);
+  if (node.type === 'RestElement') return getBoundNames(node.argument);
+  if (node.type === 'ArrayPattern') {
+    return node.elements.flatMap((element) => (element ? getBoundNames(element) : []));
   }
-
-  if (node.exportClause && ts.isNamedExports(node.exportClause)) {
-    node.exportClause.elements.forEach((e) => {
-      const name = ts.isIdentifier(e.name) ? e.name.text : e.name.getText();
-      const local = e.propertyName && ts.isIdentifier(e.propertyName) ? e.propertyName.text : name;
-      exports.push({ name, local, isReexport: !!moduleSpec, module: moduleSpec });
-    });
-  } else if (!node.exportClause && moduleSpec) {
-    // export * from './x'
-    exports.push({ name: '*', isReexport: true, module: moduleSpec });
+  if (node.type === 'ObjectPattern') {
+    return node.properties.flatMap((property) =>
+      getBoundNames(property.type === 'ObjectProperty' ? property.value : property)
+    );
   }
-
-  return exports;
-}
-
-function handleVariableStatement(node: ts.VariableStatement): ExportInfo[] {
-  const exports: ExportInfo[] = [];
-
-  node.declarationList.declarations.forEach((d) => {
-    // handle simple identifier: export const X = ...
-    if (ts.isIdentifier(d.name)) {
-      exports.push({ name: d.name.text });
-      return;
-    }
-
-    // handle array destructuring: export const [A, B] = ...
-    if (ts.isArrayBindingPattern(d.name)) {
-      d.name.elements.forEach((el) => {
-        // BindingElement may have a name or propertyName that's an Identifier
-        let elName: ts.Node | undefined;
-        if (ts.isBindingElement(el)) elName = el.name;
-        // some shapes may put a propertyName on the element
-        if (!(elName && ts.isIdentifier(elName)) && ts.isBindingElement(el) && el.propertyName) {
-          const pn = el.propertyName;
-          if (ts.isIdentifier(pn)) elName = pn;
-        }
-        if (elName && ts.isIdentifier(elName)) exports.push({ name: elName.text });
-      });
-      return;
-    }
-
-    // handle object destructuring: export const { A, B } = ...
-    if (ts.isObjectBindingPattern(d.name)) {
-      d.name.elements.forEach((el) => {
-        if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
-          exports.push({ name: el.name.text });
-        }
-      });
-    }
-  });
-
-  return exports;
-}
-
-function handleTypeDeclaration(
-  node: ts.ClassDeclaration | ts.EnumDeclaration | ts.FunctionDeclaration | ts.InterfaceDeclaration
-): ExportInfo[] {
-  const isDefault = node.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword) ?? false;
-  if (isDefault) return [{ name: 'default' }];
-  if (node.name && ts.isIdentifier(node.name)) return [{ name: node.name.text }];
   return [];
+}
+
+function getDeclaredNames(node: Declaration): string[] {
+  if (node.type === 'VariableDeclaration') {
+    return node.declarations.flatMap((declaration) => getBoundNames(declaration.id));
+  }
+  if (
+    node.type === 'ClassDeclaration' ||
+    node.type === 'FunctionDeclaration' ||
+    node.type === 'TSDeclareFunction' ||
+    node.type === 'TSEnumDeclaration' ||
+    node.type === 'TSInterfaceDeclaration'
+  ) {
+    return node.id ? [node.id.name] : [];
+  }
+  return [];
+}
+
+function handleNamedExport(node: NamedExport): ExportInfo[] {
+  if (node.declaration) return getDeclaredNames(node.declaration).map((name) => ({ name }));
+
+  const module = node.source?.value;
+  return node.specifiers.flatMap((specifier) =>
+    specifier.type === 'ExportSpecifier'
+      ? [
+          {
+            name: getSpecifierName(specifier.exported),
+            local: getSpecifierName(specifier.local),
+            isReexport: module !== undefined,
+            module,
+          },
+        ]
+      : []
+  );
 }
 
 export function parseExportsFromFile(filePath: string): ExportInfo[] {
   try {
-    const src = fs.readFileSync(filePath, 'utf8');
-    const sourceFile = ts.createSourceFile(filePath, src, ts.ScriptTarget.ESNext, true);
-    const exports: ExportInfo[] = [];
-
-    sourceFile.forEachChild((node) => {
-      if (ts.isExportDeclaration(node)) {
-        exports.push(...handleExportDeclaration(node));
-      } else if (ts.isExportAssignment(node) && !node.isExportEquals) {
-        exports.push({ name: 'default' });
-      } else if (ts.isVariableStatement(node) && node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
-        exports.push(...handleVariableStatement(node));
-      } else if (
-        (ts.isFunctionDeclaration(node) ||
-          ts.isClassDeclaration(node) ||
-          ts.isInterfaceDeclaration(node) ||
-          ts.isEnumDeclaration(node)) &&
-        node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
-      ) {
-        exports.push(...handleTypeDeclaration(node));
-      }
+    return parseModule(fs.readFileSync(filePath, 'utf8'), filePath).flatMap((node): ExportInfo[] => {
+      if (node.type === 'ExportNamedDeclaration') return handleNamedExport(node);
+      if (node.type === 'ExportAllDeclaration') return [{ name: '*', isReexport: true, module: node.source.value }];
+      if (node.type === 'ExportDefaultDeclaration') return [{ name: 'default' }];
+      return [];
     });
-
-    return exports;
   } catch {
     return [];
   }

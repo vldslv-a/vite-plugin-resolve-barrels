@@ -1,8 +1,9 @@
 import fs from 'fs';
 import path from 'path';
-import ts from 'typescript';
 import { buildExportMap } from './utils/buildExportMap.js';
+import { getSpecifierName, parseModule } from './utils/parseModule.js';
 import { resolveExportThroughBarrel } from './utils/resolveExportThroughBarrel.js';
+import type { Statement } from './utils/parseModule.js';
 import type { Plugin } from 'vite';
 
 /**
@@ -155,7 +156,14 @@ export function resolveBarrelsPlugin(options: Options) {
 
       const fileDir = path.dirname(id);
 
-      const sourceFile = ts.createSourceFile(id, code, ts.ScriptTarget.ESNext, true);
+      let statements: Statement[];
+      try {
+        statements = parseModule(code, id);
+      } catch {
+        // a syntax error: the bundler reports it better than this plugin could
+        return null;
+      }
+
       const importEdits: { start: number; end: number; text: string }[] = [];
 
       const emitLog = (...lines: string[]) => {
@@ -165,9 +173,9 @@ export function resolveBarrelsPlugin(options: Options) {
       };
 
       // eslint-disable-next-line sonarjs/cognitive-complexity
-      const visit = (node: ts.Node) => {
-        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-          const spec = node.moduleSpecifier.text;
+      const visit = (node: Statement) => {
+        if (node.type === 'ImportDeclaration') {
+          const spec = node.source.value;
 
           // Try to resolve alias first
           const { path: resolvedSpec, resolved: isAliased } = resolveAlias(spec);
@@ -200,17 +208,15 @@ export function resolveBarrelsPlugin(options: Options) {
               if (!barrelFilePath || !foundRootDir) continue;
 
               // get named imports
-              if (node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)) {
-                const { elements } = node.importClause.namedBindings;
+              const elements = node.specifiers.filter((specifier) => specifier.type === 'ImportSpecifier');
+              if (elements.length > 0) {
                 const replacements: (string | null)[] = [];
 
                 for (const el of elements) {
-                  // `el.name` is the local name (alias in the importing file),
-                  // `el.propertyName` is the original exported name when import uses `as`.
-                  const localName = el.name.text;
-                  let originalName: string;
-                  if (el.propertyName && ts.isIdentifier(el.propertyName)) originalName = el.propertyName.text;
-                  else originalName = localName;
+                  // `el.local` is the local name (alias in the importing file),
+                  // `el.imported` is the original exported name, the same one unless the import uses `as`.
+                  const localName = el.local.name;
+                  const originalName = getSpecifierName(el.imported);
 
                   // resolve where this original exported name comes from by walking re-exports
                   const dirMap = maps.get(dir) ?? new Map<string, string>();
@@ -258,7 +264,9 @@ export function resolveBarrelsPlugin(options: Options) {
                 const resolvedImports = replacements.filter((r): r is string => Boolean(r));
                 const unresolvedCount = replacements.filter((r) => !r).length;
 
-                const original = code.slice(node.getStart(), node.getEnd());
+                const start = node.start!;
+                const end = node.end!;
+                const original = code.slice(start, end);
 
                 let newText = '';
                 if (resolvedImports.length > 0) newText += resolvedImports.join('\n');
@@ -267,12 +275,9 @@ export function resolveBarrelsPlugin(options: Options) {
                   const unresolvedElements = elements.filter((_, index) => !replacements[index]);
                   const unresolvedImports = unresolvedElements
                     .map((el) => {
-                      const localName = el.name.text;
-                      if (el.propertyName && ts.isIdentifier(el.propertyName)) {
-                        const originalName = el.propertyName.text;
-                        return `${originalName} as ${localName}`;
-                      }
-                      return localName;
+                      const localName = el.local.name;
+                      const originalName = getSpecifierName(el.imported);
+                      return originalName === localName ? localName : `${originalName} as ${localName}`;
                     })
                     .join(', ');
 
@@ -287,16 +292,14 @@ export function resolveBarrelsPlugin(options: Options) {
                   emitLog(`[resolve-barrels] ${id}:`, 'import is not transformed:', original);
                 }
 
-                importEdits.push({ start: node.getStart(), end: node.getEnd(), text: newText });
+                importEdits.push({ start, end, text: newText });
               }
             }
           }
         }
-
-        ts.forEachChild(node, visit);
       };
 
-      visit(sourceFile);
+      statements.forEach(visit);
 
       if (importEdits.length === 0) return null;
 

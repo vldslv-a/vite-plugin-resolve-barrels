@@ -1,12 +1,11 @@
 import fs from 'fs';
 import path from 'path';
-import ts from 'typescript';
 import { isRelativeImport } from './isRelativeImport.js';
 import { parseExportsFromFile } from './parseExportsFromFile.js';
 import { resolveModuleFile } from './resolveModuleFile.js';
+import type { ExportInfo } from './parseExportsFromFile.js';
 
 type ResolveResult = { resolved: string; importName: string; chain: string[]; external?: boolean } | null;
-type ExportInfo = { name: string; local?: string; isReexport?: boolean; module?: string };
 
 export function resolveExportThroughBarrel(
   barrelDir: string,
@@ -117,43 +116,24 @@ export function resolveExportThroughBarrel(
       // Check if this index file was already visited to prevent infinite recursion
       if (visited.has(idx)) continue;
 
-      const source = fs.readFileSync(idx, 'utf8');
-      const sourceFile = ts.createSourceFile(idx, source, ts.ScriptTarget.ESNext, true);
-
-      const result = processSourceFileForReexports(sourceFile, dir, idx);
+      const result = processModulesOfReexports(parseExportsFromFile(idx), dir, idx);
       if (result) return result;
     }
 
     return null;
   }
 
-  function processSourceFileForReexports(sourceFile: ts.SourceFile, dir: string, idx: string): ResolveResult {
-    let found: ResolveResult = null;
-
-    sourceFile.forEachChild((node) => {
-      if (found) return; // Early exit if already found
-
-      if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-        const mod = node.moduleSpecifier.text;
-        const target = resolveModuleFile(dir, mod);
-        if (target) {
-          const candidateDir = fs.statSync(target).isFile() ? path.dirname(target) : target;
-          // Only recurse if the candidate directory is different from current directory
-          if (candidateDir !== dir) {
-            const res = walkIndex(candidateDir);
-            if (res) {
-              found = {
-                resolved: res.resolved,
-                importName: res.importName,
-                chain: [idx, ...res.chain],
-              };
-            }
-          }
-        }
+  function processModulesOfReexports(exports: ExportInfo[], dir: string, idx: string): ResolveResult {
+    for (const { module } of exports) {
+      const target = module && resolveModuleFile(dir, module);
+      // Only recurse if the candidate directory is different from current directory
+      if (target && path.dirname(target) !== dir) {
+        const res = walkIndex(path.dirname(target));
+        if (res) return { resolved: res.resolved, importName: res.importName, chain: [idx, ...res.chain] };
       }
-    });
+    }
 
-    return found;
+    return null;
   }
 
   function walkIndex(dir: string): ResolveResult {
