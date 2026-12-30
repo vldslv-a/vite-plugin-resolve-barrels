@@ -285,9 +285,10 @@ test('buildStart handles writeFileSync errors gracefully', () => {
       logToFile: true,
       logFilePath: 'some/path',
     });
-    // should not throw
-    callPluginMethod(plugin, 'buildStart');
-    callPluginMethod(plugin, 'buildEnd');
+    expect(() => {
+      callPluginMethod(plugin, 'buildStart');
+      callPluginMethod(plugin, 'buildEnd');
+    }).not.toThrow();
   } finally {
     fs.writeFileSync = orig;
   }
